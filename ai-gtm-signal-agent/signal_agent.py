@@ -82,6 +82,7 @@ def main():
     ap.add_argument("--sources", default=str(HERE/"sources.json"))
     ap.add_argument("--ledger", default=str(HERE/"signal-ledger.csv"))
     ap.add_argument("--brief", default=str(HERE/"morning-brief.md"))
+    ap.add_argument("--days", type=int, default=14, help="only signals published within this many days")
     ap.add_argument("--sample", help="local RSS/Atom file to run offline instead of fetching")
     args = ap.parse_args()
     now = datetime.now(timezone.utc)
@@ -100,6 +101,11 @@ def main():
                 signals += got
             except Exception as e:
                 failures.append(f"{s['name']}: {type(e).__name__} {e}")
+    # Recency gate: feeds backfill months of old items. A morning brief is
+    # about what changed, so old signals never enter the ledger.
+    from datetime import timedelta
+    cutoff = now - timedelta(days=args.days)
+    signals = [s for s in signals if not s.get("published") or s["published"].astimezone(timezone.utc) >= cutoff]
     new_rows = []
     for sig in signals:
         if sig["source_url"] in seen: continue

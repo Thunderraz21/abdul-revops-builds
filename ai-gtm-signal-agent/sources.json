@@ -1,4 +1,18 @@
 [
-  {"name": "HubSpot Marketing Blog", "url": "https://blog.hubspot.com/marketing/rss.xml"},
-  {"name": "HubSpot Sales Blog", "url": "https://blog.hubspot.com/sales/rss.xml"}
+  {
+    "name": "HubSpot Marketing Blog",
+    "url": "https://blog.hubspot.com/marketing/rss.xml"
+  },
+  {
+    "name": "HubSpot Sales Blog",
+    "url": "https://blog.hubspot.com/sales/rss.xml"
+  },
+  {
+    "name": "We Work Remotely Sales and Marketing Jobs",
+    "url": "https://weworkremotely.com/categories/remote-sales-and-marketing-jobs.rss"
+  },
+  {
+    "name": "Digiday Agency News",
+    "url": "https://digiday.com/feed/"
+  }
 ]
