@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Sample</title>
+<item><title>Agency hiring RevOps Engineer to fix CRM pipeline</title>
+<link>https://example.com/agency-hiring-revops</link>
+<description>A US agency is hiring a RevOps engineer for CRM automation, outbound workflow and retention reporting in HubSpot and Clay.</description>
+<pubDate>Mon, 15 Dec 2026 04:00:00 GMT</pubDate></item>
+<item><title>Celebrity chef opens restaurant</title>
+<link>https://example.com/chef</link>
+<description>A chef opened a restaurant this week.</description>
+<pubDate>Mon, 15 Dec 2026 04:00:00 GMT</pubDate></item>
+</channel></rss>
