@@ -2,8 +2,8 @@
 """AI GTM Signal Agent v2. Stdlib only.
 Fetches RSS/Atom sources, dedupes against a CSV ledger, scores each signal
 with an explainable rubric, writes a morning brief. Nothing posts or messages.
-LLM scoring runs when ANTHROPIC_API_KEY or OPENAI_API_KEY is set in the
-environment (model overridable via ANTHROPIC_MODEL / OPENAI_MODEL).
+LLM scoring runs when GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY is set
+in the environment (model overridable via GEMINI_MODEL / ANTHROPIC_MODEL / OPENAI_MODEL).
 With no key it falls back to deterministic keyword scoring. The brief always
 labels which scorer ran. No keys are read from files or stored anywhere.
 """
@@ -78,13 +78,32 @@ def move(sig, total):
 LLM_SYSTEM = """You score GTM signals for Abdul Raza. He helps US and UK agencies generate revenue by automating RevOps with AI: CRM, outbound, delivery, retention, reporting. Score only what the source text says. Never invent a company, number, date or person. Rubric: relevance 40 (agencies, RevOps, CRM, outbound, AI automation), money 30 (hiring, funding, growth, named pain someone pays to fix), timing 20 (fresh beats old), actionable 10 (one specific move today). Reply with JSON only: {"relevance":int,"money":int,"timing":int,"actionable":int,"why_it_matters":"two short plain lines","suggested_move":"one specific move, or none if total under 50"}"""
 
 def llm_provider():
+    if os.environ.get("GEMINI_API_KEY") or os.environ.get("USE_GEMINI_CONNECTOR"): return "gemini"
     if os.environ.get("ANTHROPIC_API_KEY"): return "anthropic"
     if os.environ.get("OPENAI_API_KEY"): return "openai"
     return None
 
 def llm_score(sig, provider):
     prompt = f"Headline: {sig['headline']}\nSource: {sig['source_name']}\nPublished: {sig.get('published')}\nSource text: {sig['what_happened']}"
-    if provider == "anthropic":
+    if provider == "gemini":
+        model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+        body = {"systemInstruction": {"parts": [{"text": LLM_SYSTEM}]},
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json"}}
+        headers = {"content-type": "application/json"}
+        if os.environ.get("GEMINI_API_KEY"):
+            headers["x-goog-api-key"] = os.environ["GEMINI_API_KEY"]
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            data=json.dumps(body).encode(), headers=headers)
+        if not os.environ.get("GEMINI_API_KEY"):
+            import sys
+            sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+            from dynamic_credentials import add_surrogate_to_request
+            add_surrogate_to_request(req, "custom.gemini", allowed_hosts=["generativelanguage.googleapis.com"])
+        with urllib.request.urlopen(req, timeout=60) as r: resp = json.load(r)
+        text = "".join(part.get("text","") for part in resp["candidates"][0]["content"]["parts"])
+    elif provider == "anthropic":
         model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5")
         body = {"model": model, "max_tokens": 400, "system": LLM_SYSTEM,
                 "messages": [{"role": "user", "content": prompt}]}
@@ -128,7 +147,7 @@ def main():
     ap.add_argument("--days", type=int, default=14, help="only signals published within this many days")
     ap.add_argument("--sample", help="local RSS/Atom file to run offline instead of fetching")
     ap.add_argument("--scorer", choices=["auto","keyword","llm"], default="auto",
-                    help="auto: LLM if ANTHROPIC_API_KEY/OPENAI_API_KEY set, else keyword")
+                    help="auto: LLM if GEMINI_API_KEY/ANTHROPIC_API_KEY/OPENAI_API_KEY set, else keyword")
     ap.add_argument("--llm-limit", type=int, default=25,
                     help="max signals sent to the LLM, best keyword candidates first")
     ap.add_argument("--log-outcome", nargs=2, metavar=("SIGNAL_ID","OUTCOME"),
@@ -174,7 +193,7 @@ def main():
         seen.add(sig["source_url"]); fresh.append(sig)
     provider = llm_provider() if args.scorer in ("auto","llm") else None
     if args.scorer == "llm" and not provider:
-        failures.append("LLM scorer requested but no ANTHROPIC_API_KEY or OPENAI_API_KEY in environment; keyword scorer used")
+        failures.append("LLM scorer requested but no GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY in environment; keyword scorer used")
     # Keyword pre-score everything; LLM re-scores only the best candidates,
     # so a run never sends hundreds of signals to a paid API.
     prescored = sorted(fresh, key=lambda s: -sum(score(s, now)))
