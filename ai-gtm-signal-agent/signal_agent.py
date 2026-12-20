@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""AI GTM Signal Agent v1. Stdlib only.
+"""AI GTM Signal Agent v2. Stdlib only.
 Fetches RSS/Atom sources, dedupes against a CSV ledger, scores each signal
 with an explainable rubric, writes a morning brief. Nothing posts or messages.
-Scoring here is deterministic keyword scoring so v1 runs with no API key.
-The LLM scoring prompt in scoring_prompt.md replaces it in n8n/Claude later.
+LLM scoring runs when ANTHROPIC_API_KEY or OPENAI_API_KEY is set in the
+environment (model overridable via ANTHROPIC_MODEL / OPENAI_MODEL).
+With no key it falls back to deterministic keyword scoring. The brief always
+labels which scorer ran. No keys are read from files or stored anywhere.
 """
-import argparse, csv, hashlib, json, re, sys
+import argparse, csv, hashlib, json, os, re, sys
 import urllib.request, xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -72,6 +74,47 @@ def move(sig, total):
     if any(w in t for w in ("launch","release","update")): return "Test the update in a sandbox build, then post what actually changed for agency RevOps."
     return "Write one plain post or comment tying this to a real agency RevOps failure mode."
 
+
+LLM_SYSTEM = """You score GTM signals for Abdul Raza. He helps US and UK agencies generate revenue by automating RevOps with AI: CRM, outbound, delivery, retention, reporting. Score only what the source text says. Never invent a company, number, date or person. Rubric: relevance 40 (agencies, RevOps, CRM, outbound, AI automation), money 30 (hiring, funding, growth, named pain someone pays to fix), timing 20 (fresh beats old), actionable 10 (one specific move today). Reply with JSON only: {"relevance":int,"money":int,"timing":int,"actionable":int,"why_it_matters":"two short plain lines","suggested_move":"one specific move, or none if total under 50"}"""
+
+def llm_provider():
+    if os.environ.get("ANTHROPIC_API_KEY"): return "anthropic"
+    if os.environ.get("OPENAI_API_KEY"): return "openai"
+    return None
+
+def llm_score(sig, provider):
+    prompt = f"Headline: {sig['headline']}\nSource: {sig['source_name']}\nPublished: {sig.get('published')}\nSource text: {sig['what_happened']}"
+    if provider == "anthropic":
+        model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5")
+        body = {"model": model, "max_tokens": 400, "system": LLM_SYSTEM,
+                "messages": [{"role": "user", "content": prompt}]}
+        req = urllib.request.Request("https://api.anthropic.com/v1/messages",
+            data=json.dumps(body).encode(), headers={
+            "x-api-key": os.environ["ANTHROPIC_API_KEY"],
+            "anthropic-version": "2023-06-01", "content-type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r: resp = json.load(r)
+        text = "".join(b.get("text","") for b in resp.get("content", []))
+    else:
+        model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+        body = {"model": model, "messages": [
+            {"role": "system", "content": LLM_SYSTEM},
+            {"role": "user", "content": prompt}]}
+        req = urllib.request.Request("https://api.openai.com/v1/chat/completions",
+            data=json.dumps(body).encode(), headers={
+            "Authorization": "Bearer " + os.environ["OPENAI_API_KEY"],
+            "content-type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r: resp = json.load(r)
+        text = resp["choices"][0]["message"]["content"]
+    m = re.search(r"\{.*\}", text, re.S)
+    d = json.loads(m.group(0))
+    rel = max(0, min(40, int(d["relevance"]))); money = max(0, min(30, int(d["money"])))
+    timing = max(0, min(20, int(d["timing"]))); act = max(0, min(10, int(d["actionable"])))
+    return rel, money, timing, act, clean(d.get("why_it_matters",""))[:300], clean(d.get("suggested_move",""))[:300], model
+
+def why_keyword(sig, total):
+    if total < 50: return ""
+    return "Keyword scorer: headline and summary hit agency, RevOps or money terms. Read the source before acting."
+
 def load_ledger(path):
     if not path.exists(): return [], set()
     with path.open(newline="",encoding="utf-8") as f: rows=list(csv.DictReader(f))
@@ -84,17 +127,36 @@ def main():
     ap.add_argument("--brief", default=str(HERE/"morning-brief.md"))
     ap.add_argument("--days", type=int, default=14, help="only signals published within this many days")
     ap.add_argument("--sample", help="local RSS/Atom file to run offline instead of fetching")
+    ap.add_argument("--scorer", choices=["auto","keyword","llm"], default="auto",
+                    help="auto: LLM if ANTHROPIC_API_KEY/OPENAI_API_KEY set, else keyword")
+    ap.add_argument("--llm-limit", type=int, default=25,
+                    help="max signals sent to the LLM, best keyword candidates first")
+    ap.add_argument("--log-outcome", nargs=2, metavar=("SIGNAL_ID","OUTCOME"),
+                    help="record what happened after acting on a signal, then exit")
+    ap.add_argument("--set-status", choices=["new","approved","done","skipped"],
+                    help="with --log-outcome, also set status (default done)")
     args = ap.parse_args()
     now = datetime.now(timezone.utc)
     sources = json.loads(Path(args.sources).read_text())
     ledger_path = Path(args.ledger); rows, seen = load_ledger(ledger_path)
+    if args.log_outcome:
+        sid, outcome = args.log_outcome; found = 0
+        for r in rows:
+            if r.get("signal_id") == sid:
+                r["outcome"] = outcome; r["status"] = args.set_status or "done"; found += 1
+        if not found:
+            print(f"no signal with id {sid} in {ledger_path}"); return 1
+        with ledger_path.open("w",newline="",encoding="utf-8") as f:
+            w=csv.DictWriter(f,fieldnames=FIELDS); w.writeheader(); w.writerows(rows)
+        print(f"outcome logged for {sid}: status={args.set_status or 'done'}")
+        return 0
     signals, failures = [], []
     if args.sample:
         signals = parse_feed(Path(args.sample).read_bytes(), "Sample feed")
     else:
         for s in sources:
             try:
-                req = urllib.request.Request(s["url"], headers={"User-Agent":"AI-GTM-Signal-Agent/1.0"})
+                req = urllib.request.Request(s["url"], headers={"User-Agent":"AI-GTM-Signal-Agent/2.0"})
                 with urllib.request.urlopen(req, timeout=20) as r: data = r.read()
                 got = parse_feed(data, s["name"])
                 if not got: failures.append(f"{s['name']}: feed opened but no items parsed")
@@ -106,27 +168,53 @@ def main():
     from datetime import timedelta
     cutoff = now - timedelta(days=args.days)
     signals = [s for s in signals if not s.get("published") or s["published"].astimezone(timezone.utc) >= cutoff]
-    new_rows = []
+    fresh = []
     for sig in signals:
         if sig["source_url"] in seen: continue
-        seen.add(sig["source_url"])
+        seen.add(sig["source_url"]); fresh.append(sig)
+    provider = llm_provider() if args.scorer in ("auto","llm") else None
+    if args.scorer == "llm" and not provider:
+        failures.append("LLM scorer requested but no ANTHROPIC_API_KEY or OPENAI_API_KEY in environment; keyword scorer used")
+    # Keyword pre-score everything; LLM re-scores only the best candidates,
+    # so a run never sends hundreds of signals to a paid API.
+    prescored = sorted(fresh, key=lambda s: -sum(score(s, now)))
+    llm_urls = {s["source_url"] for s in prescored[:args.llm_limit]} if provider else set()
+    scorer_label = "keyword (deterministic, no API key used)"
+    llm_done = 0
+    new_rows = []
+    for sig in fresh:
         rel, money, timing, act = score(sig, now); total = rel+money+timing+act
+        why, mv = why_keyword(sig, total), move(sig, total)
+        if sig["source_url"] in llm_urls:
+            try:
+                rel, money, timing, act, why, mv, model = llm_score(sig, provider)
+                total = rel+money+timing+act; llm_done += 1
+                scorer_label = f"LLM ({provider}, {model}) on top {args.llm_limit} keyword candidates, keyword for the rest"
+                if total < 50: mv = "none"
+            except Exception as e:
+                failures.append(f"LLM scoring failed for '{sig['headline'][:60]}': {type(e).__name__} {e}; keyword score kept")
         row = {k:"" for k in FIELDS}
         row.update({"signal_id":now.strftime("%Y%m%d")+"-"+slug(sig["headline"]),
           "date_found":now.date().isoformat(),"source_name":sig["source_name"],
           "source_url":sig["source_url"],"headline":sig["headline"],
           "what_happened":sig["what_happened"],"score_relevance":rel,"score_money":money,
           "score_timing":timing,"score_actionable":act,"score_total":total,
-          "why_it_matters":"","suggested_move":move(sig,total),
+          "why_it_matters":why,"suggested_move":mv,
           "status":"new" if total>=50 else "skipped","outcome":"","notes":""})
         new_rows.append(row)
+    if provider and llm_done == 0 and fresh:
+        scorer_label = "keyword (LLM was configured but every LLM call failed, see failures)"
     rows += new_rows
     with ledger_path.open("w",newline="",encoding="utf-8") as f:
         w=csv.DictWriter(f,fieldnames=FIELDS); w.writeheader(); w.writerows(rows)
-    passed = sorted([r for r in new_rows if int(r["score_total"])>=50],
+    # Brief shows everything that passed today, not just this run's new rows,
+    # so a second run never wipes the morning's signals.
+    passed = sorted([r for r in rows if r.get("date_found")==now.date().isoformat()
+                     and int(r["score_total"])>=50],
                     key=lambda r:-int(r["score_total"]))[:10]
     lines = [f"# Morning brief, {now.date().isoformat()}","",
-      f"New signals checked: {len(new_rows)}. Passed 50: {len(passed)}.",""]
+      f"New signals checked: {len(new_rows)}. Passed 50: {len(passed)}.",
+      f"Scorer: {scorer_label}.",""]
     if failures:
         lines += ["Source failures, named not hidden:"]+[f"- {x}" for x in failures]+[""]
     if not passed: lines.append("Nothing passed the bar today. That is a valid brief.")
@@ -135,7 +223,9 @@ def main():
           f"Source: {r['source_name']}. {r['source_url']}",
           f"Scores: relevance {r['score_relevance']}/40, money {r['score_money']}/30, timing {r['score_timing']}/20, actionable {r['score_actionable']}/10",
           f"What happened: {r['what_happened'] or 'See source.'}",
-          f"Your move: {r['suggested_move']}",""]
+          f"Why it matters: {r['why_it_matters'] or 'See source.'}",
+          f"Your move: {r['suggested_move']}",
+          f"Status: {r['status']}. Signal ID: {r['signal_id']}",""]
     Path(args.brief).write_text("\n".join(lines),encoding="utf-8")
     print(f"checked={len(new_rows)} passed={len(passed)} failures={len(failures)} brief={args.brief}")
     return 0

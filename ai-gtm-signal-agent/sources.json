@@ -14,5 +14,33 @@
   {
     "name": "Digiday Agency News",
     "url": "https://digiday.com/feed/"
+  },
+  {
+    "name": "Himalayas Remote Jobs",
+    "url": "https://himalayas.app/jobs/rss"
+  },
+  {
+    "name": "Clay Changelog",
+    "url": "https://www.clay.com/changelog/rss.xml"
+  },
+  {
+    "name": "Clay Blog",
+    "url": "https://www.clay.com/blog/rss.xml"
+  },
+  {
+    "name": "n8n Blog",
+    "url": "https://blog.n8n.io/rss/"
+  },
+  {
+    "name": "TechCrunch Startups and Funding",
+    "url": "https://techcrunch.com/category/startups/feed/"
+  },
+  {
+    "name": "SaaStr",
+    "url": "https://www.saastr.com/feed/"
+  },
+  {
+    "name": "Zapier Blog",
+    "url": "https://zapier.com/blog/feed/"
   }
 ]
